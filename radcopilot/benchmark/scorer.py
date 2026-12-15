@@ -412,6 +412,10 @@ def score_cases(
     3. `predictions` mapping keyed by case_id
     4. `predictor(case)` callback returning a string or mapping
 
+    External predictions are authoritative. Missing or failed outputs appear in
+    errors even if a previous prediction was saved in the case. Coverage and
+    pass_rate_all use the attempted subset after max_cases is applied.
+
     Returns:
     {
       ok: true,
@@ -421,8 +425,10 @@ def score_cases(
       errors: [...]
     }
     """
-    if not isinstance(cases, Sequence):
-        return {"ok": False, "error": "Cases must be a sequence."}
+    if not isinstance(cases, Sequence) or isinstance(cases, (str, bytes, bytearray)):
+        return {"ok": False, "error": "Cases must be a sequence of mappings."}
+    if predictions is not None and predictor is not None:
+        return {"ok": False, "error": "Supply predictions or a predictor, not both."}
 
     safe_cases = list(cases[: max(1, int(max_cases))])
     results: list[dict[str, Any]] = []
@@ -443,6 +449,9 @@ def score_cases(
             }
 
     for idx, case in enumerate(safe_cases):
+        if not isinstance(case, Mapping):
+            errors.append({"case_index": idx, "case_id": "", "error": "Case must be a mapping."})
+            continue
         resolved_prediction = _resolve_prediction(
             case=case,
             case_index=idx,
@@ -459,6 +468,7 @@ def score_cases(
                     "generated_impression",
                     "generated_text",
                     "output",
+                    "candidate",
                     "result",
                     "response",
                 ),
@@ -468,7 +478,9 @@ def score_cases(
 
         scored = score_case(
             case,
-            prediction=candidate_text if candidate_text else None,
+            # None selects an embedded prediction. An explicit empty result must
+            # stay empty even if this row contains output from an older run.
+            prediction=candidate_text if predictions is not None or predictor is not None else None,
             case_index=idx,
             pass_threshold=pass_threshold,
         )
@@ -485,9 +497,15 @@ def score_cases(
             )
 
     aggregate = summarize_case_scores(results, pass_threshold=pass_threshold)
+    attempted = len(safe_cases)
     return {
         "ok": True,
         "count": len(results),
+        "attempted": attempted,
+        "unscored": len(errors),
+        "truncated": attempted < len(cases),
+        "coverage": round(len(results) / attempted, 4) if attempted else None,
+        "pass_rate_all": round(aggregate["passed"] / attempted, 4) if attempted else None,
         "items": results,
         "aggregate": aggregate,
         "errors": errors,
@@ -982,14 +1000,14 @@ def _resolve_prediction(
             if isinstance(result, Mapping):
                 return result
             return _clean_text(result, MAX_TEXT_CHARS)
-        except Exception as exc:
-            return {"prediction": "", "error": f"{type(exc).__name__}: {exc}"}
+        except Exception:
+            # Prediction errors can contain sensitive input. Report a missing
+            # prediction through the normal scoring path without the raw error.
+            return ""
 
     if predictions is None:
-        return _first_text(
-            case,
-            ("predicted_text", "prediction", "generated_impression", "generated_text", "output", "result", "response"),
-        )
+        # score_case reads the row directly when no external source was supplied.
+        return ""
 
     if isinstance(predictions, Mapping):
         case_id = _clean_text(case.get("case_id", ""), 120)
